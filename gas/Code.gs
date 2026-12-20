@@ -79,6 +79,8 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  const lock = LockService.getScriptLock();
+  let lockAcquired = false;
   try {
     let payload = {};
     if (e && e.postData && e.postData.contents) {
@@ -91,19 +93,30 @@ function doPost(e) {
       return createJsonResponse({ success: false, error: '未授權的操作：管理密鑰錯誤或未提供' });
     }
 
+    // 取得腳本級互斥鎖（最多等待 30 秒），徹底杜絕多筆併發刪除或新增造成 Google Sheets 列號錯位與殘留
+    lockAcquired = lock.tryLock(30000);
+    if (!lockAcquired) {
+      return createJsonResponse({ success: false, error: '伺服器忙碌中，請稍後重試' });
+    }
+
     const sheet = getSheet();
 
     if (action === 'addDispatch') {
       const { customer, project, material, driver, plate, weight, exit_time } = payload;
       if (!plate || !weight) return createJsonResponse({ success: false, error: '車牌與重量為必填欄位' });
       const lastRow = sheet.getLastRow();
-      let nextId = 1;
+      let maxId = 0;
       if (lastRow > 1) {
-        const lastIdVal = sheet.getRange(lastRow, 1).getValue();
-        nextId = (Number(lastIdVal) || (lastRow - 1)) + 1;
+        const idCol = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+        for (let i = 0; i < idCol.length; i++) {
+          const val = Number(idCol[i][0]) || 0;
+          if (val > maxId) maxId = val;
+        }
       }
+      const nextId = maxId + 1;
       const now = Utilities.formatDate(new Date(),'Asia/Taipei','yyyy-MM-dd HH:mm:ss');
       sheet.appendRow([nextId, customer||'', project||'', material||'', driver||'-', plate.trim().toUpperCase(), Number(weight), exit_time||'-', now]);
+      SpreadsheetApp.flush();
       return createJsonResponse({ success: true, message: '新增成功', data: { id: nextId, customer, project, material, driver, plate, weight: Number(weight), exit_time, created_at: now } });
     }
 
@@ -134,6 +147,7 @@ function doPost(e) {
       if (remainingRows.length > 0) {
         sheet.getRange(2, 1, remainingRows.length, numCols).setValues(remainingRows);
       }
+      SpreadsheetApp.flush();
       return createJsonResponse({ success: true, message: `已成功刪除 ${deletedCount} 筆紀錄`, deletedCount, deletedIds: targetIds });
     }
 
@@ -145,6 +159,7 @@ function doPost(e) {
       if (lastRow <= 1) {
         // 若試算表目前為空，直接作為新紀錄補齊追加
         sheet.appendRow([Number(id), customer||'', project||'', material||'', driver||'-', plate ? plate.trim().toUpperCase() : '', Number(weight)||0, exit_time||'-', now]);
+        SpreadsheetApp.flush();
         return createJsonResponse({ success: true, message: '原ID不存在，已自動補建追加紀錄', data: { id: Number(id), customer, project, material, driver, plate, weight: Number(weight), exit_time, created_at: now } });
       }
       const idValues = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
@@ -155,9 +170,11 @@ function doPost(e) {
       if (targetRow === -1) {
         // 找不到指定 ID 時，自動補建該筆紀錄，避免拋出找不到錯誤導致前端回滾
         sheet.appendRow([Number(id), customer||'', project||'', material||'', driver||'-', plate ? plate.trim().toUpperCase() : '', Number(weight)||0, exit_time||'-', now]);
+        SpreadsheetApp.flush();
         return createJsonResponse({ success: true, message: '原ID不存在，已自動補建追加紀錄', data: { id: Number(id), customer, project, material, driver, plate, weight: Number(weight), exit_time, created_at: now } });
       }
       sheet.getRange(targetRow, 2, 1, 7).setValues([[customer||'', project||'', material||'', driver||'-', plate ? plate.trim().toUpperCase() : '', Number(weight)||0, exit_time||'-']]);
+      SpreadsheetApp.flush();
       return createJsonResponse({ success: true, message: '修改成功', data: { id: Number(id), customer, project, material, driver, plate, weight: Number(weight), exit_time, updated_at: now } });
     }
 
@@ -181,12 +198,17 @@ function doPost(e) {
       } else {
         settingsSheet.appendRow(rowData);
       }
+      SpreadsheetApp.flush();
       return createJsonResponse({ success: true, message: '工程設定已儲存', project: pName, target: Number(target)||0, waitPhone: String(waitPhone||'').trim() });
     }
 
     return createJsonResponse({ success: false, error: '未知的 POST 操作: ' + action });
   } catch (err) {
     return createJsonResponse({ success: false, error: err.toString() });
+  } finally {
+    if (lockAcquired) {
+      try { lock.releaseLock(); } catch (le) {}
+    }
   }
 }
 

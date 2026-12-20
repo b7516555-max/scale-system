@@ -1883,7 +1883,12 @@
 
     async function loadRecords() {
       try {
-        currentRecords = await window.ScaleApi.fetchDispatches();
+        const fetched = await window.ScaleApi.fetchDispatches();
+        // 若目前仍有刪除動作正在背景排隊同步至雲端，過濾掉正在刪除中的 ID，避免重新整理時已刪除車次短暫回彈閃現
+        currentRecords = fetched.filter(r => {
+          const rid = Number(r.id);
+          return !pendingDeleteIds.has(rid);
+        });
         const removedProjects = getRemovedProjects();
 
         // 讀取隱藏在 __SET__ 記錄中的工程設定並同步至 localStorage 與預先建檔清單
@@ -1957,7 +1962,9 @@
         renderTable();
         updateDemandStatus();
         const visibleCount = currentRecords.filter(r => r.plate !== '__SET__').length;
-        document.getElementById("apiStatusText").textContent = '連線正常 (共 ' + visibleCount + ' 筆)';
+        if (!isDeleteSyncRunning && pendingCloudDeleteQueue.length === 0) {
+          document.getElementById("apiStatusText").textContent = '連線正常 (共 ' + visibleCount + ' 筆)';
+        }
 
       } catch (err) {
         console.error('讀取失敗:', err);
@@ -1972,8 +1979,13 @@
         btn.disabled = true;
         btn.textContent = "⏳ 同步中...";
       }
-      if (statusEl) statusEl.textContent = "正在從雲端載入最新紀錄...";
       try {
+        // 若尚有背景刪除正在同步，先等待刪除與雲端核對完成，再抓取最新清單
+        if (isDeleteSyncRunning || pendingCloudDeleteQueue.length > 0) {
+          if (statusEl) statusEl.textContent = "⏳ 等待雲端刪除同步完成...";
+          await waitForDeleteSyncDone();
+        }
+        if (statusEl) statusEl.textContent = "正在從雲端載入最新紀錄...";
         await loadRecords();
         if (btn) btn.textContent = "✅ 已更新";
         setTimeout(() => {
@@ -2275,8 +2287,14 @@
       submitBtn.disabled = true;
       submitBtn.textContent = isEditing ? "正在儲存修改..." : "正在儲存...";
 
-      // 備份原始紀錄以便失敗時回滾
-      const originalRecords = [...currentRecords];
+      // 僅備份被編輯的單筆原始紀錄，避免失敗回滾時覆蓋掉期間被連續刪除的其他車次
+      const targetEditingId = editingDispatchId; // 妥善保留欲編輯的 ID，避免被 cancelEditEntry 清空
+      const originalTargetRecord = isEditing
+        ? (() => {
+            const found = currentRecords.find(r => Number(r.id) === Number(targetEditingId) || (r.tempId && Number(r.tempId) === Number(targetEditingId)));
+            return found ? { ...found } : null;
+          })()
+        : null;
 
       // 樂觀更新 (Optimistic UI)：0 秒立即反應在表格、累計與需求統計上，不必等待 GAS
       const removedProjects = getRemovedProjects();
@@ -2285,7 +2303,6 @@
         saveRemovedProjects(removedProjects, true);
       }
 
-      const targetEditingId = editingDispatchId; // 妥善保留欲編輯的 ID，避免被 cancelEditEntry 清空
       let tempId = null;
 
       if (isEditing) {
@@ -2301,6 +2318,7 @@
       } else {
         // 先給予暫時的臨時 ID，立即加入表格並清空表單，讓操作者能馬上記錄下一車
         tempId = Date.now();
+        knownTempIds.add(tempId);
         const optimisticRecord = {
           id: tempId,
           tempId: tempId,
@@ -2365,29 +2383,45 @@
         } else {
           const res = await window.ScaleApi.postAction('addDispatch', payload);
           if (res && res.success && res.data) {
-            // 用雲端回傳的正式 ID 替換臨時 ID，並保留 tempId
-            const idx = currentRecords.findIndex(r => r.tempId === tempId || Number(r.id) === Number(tempId));
-            if (idx !== -1) {
-              currentRecords[idx].id = res.data.id;
-              currentRecords[idx].tempId = tempId;
-              saveCachedRecords(currentRecords);
-              // 即刻重新渲染表格，讓畫面上的「編輯」與「刪除」按鈕帶入正式 ID，不必重新整理即可直接編輯！
-              renderTable();
-            }
-            // 若使用者在背景同步完成前已點擊編輯此車次，同步更新表單中的 editingDispatchId
-            if (editingDispatchId && (editingDispatchId === tempId || Number(editingDispatchId) === Number(tempId))) {
-              editingDispatchId = res.data.id;
-              const editIdInput = document.getElementById("editDispatchId");
-              if (editIdInput) editIdInput.value = res.data.id;
+            const realCloudId = Number(res.data.id);
+            tempIdToRealId.set(Number(tempId), realCloudId);
+
+            // 若使用者在新增尚未同步完成前就立即點擊刪除了這筆車次，馬上補刪雲端剛建立的正式 ID！
+            if (pendingDeleteIds.has(Number(tempId))) {
+              pendingDeleteIds.add(realCloudId);
+              enqueueCloudDeletes([realCloudId]);
+            } else {
+              // 用雲端回傳的正式 ID 替換臨時 ID，並保留 tempId
+              const idx = currentRecords.findIndex(r => r.tempId === tempId || Number(r.id) === Number(tempId));
+              if (idx !== -1) {
+                currentRecords[idx].id = realCloudId;
+                currentRecords[idx].tempId = tempId;
+                saveCachedRecords(currentRecords);
+                // 即刻重新渲染表格，讓畫面上的「編輯」與「刪除」按鈕帶入正式 ID，不必重新整理即可直接編輯！
+                renderTable();
+              }
+              // 若使用者在背景同步完成前已點擊編輯此車次，同步更新表單中的 editingDispatchId
+              if (editingDispatchId && (editingDispatchId === tempId || Number(editingDispatchId) === Number(tempId))) {
+                editingDispatchId = realCloudId;
+                const editIdInput = document.getElementById("editDispatchId");
+                if (editIdInput) editIdInput.value = realCloudId;
+              }
             }
           }
         }
         const visibleCount = currentRecords.filter(r => r.plate !== '__SET__').length;
-        if (statusEl) statusEl.textContent = '連線正常 (共 ' + visibleCount + ' 筆)';
+        if (statusEl && !isDeleteSyncRunning && pendingCloudDeleteQueue.length === 0) {
+          statusEl.textContent = '連線正常 (共 ' + visibleCount + ' 筆)';
+        }
       } catch (err) {
-        console.error("雲端儲存失敗，進行資料回滾:", err);
+        console.error("雲端儲存失敗，進行單筆安全回滾:", err);
         alert((isEditing ? "雲端修改同步失敗: " : "雲端儲存同步失敗: ") + err.message);
-        currentRecords = originalRecords;
+        if (isEditing && originalTargetRecord) {
+          const recIdx = currentRecords.findIndex(r => Number(r.id) === Number(targetEditingId) || (r.tempId && Number(r.tempId) === Number(targetEditingId)));
+          if (recIdx !== -1) currentRecords[recIdx] = originalTargetRecord;
+        } else if (!isEditing && tempId) {
+          currentRecords = currentRecords.filter(r => r.tempId !== tempId && Number(r.id) !== Number(tempId));
+        }
         saveCachedRecords(currentRecords);
         renderTable();
         updateDemandStatus();
@@ -2397,50 +2431,256 @@
       }
     }
 
-    async function deleteRecord(id) {
+    // ===== 統一連續刪除佇列 + 雲端殘留自動核對補刪引擎 =====
+    const knownTempIds = new Set();
+    const tempIdToRealId = new Map();
+    const pendingDeleteIds = new Set();
+    const verifiedDeleteTargetIds = new Set();
+    let pendingCloudDeleteQueue = [];
+    let isDeleteSyncRunning = false;
+    let deleteSyncDoneResolvers = [];
+    let gasSupportsBatchDelete = null; // null=未偵測, true=支援批次, false=舊版僅支援單筆
+
+    function waitForDeleteSyncDone() {
+      if (!isDeleteSyncRunning && pendingCloudDeleteQueue.length === 0) {
+        return Promise.resolve();
+      }
+      return new Promise(resolve => deleteSyncDoneResolvers.push(resolve));
+    }
+
+    function updateDeleteStatusUI(msg) {
+      const statusEl = document.getElementById("apiStatusText");
+      if (statusEl && msg) statusEl.textContent = msg;
+    }
+
+    function enqueueCloudDeletes(ids) {
+      const list = Array.isArray(ids) ? ids : [ids];
+      list.forEach(rawId => {
+        const idNum = Number(rawId);
+        if (!idNum) return;
+        pendingDeleteIds.add(idNum);
+        verifiedDeleteTargetIds.add(idNum);
+        if (!pendingCloudDeleteQueue.includes(idNum)) {
+          pendingCloudDeleteQueue.push(idNum);
+        }
+      });
+      if (!isDeleteSyncRunning) {
+        processCloudDeleteQueue();
+      }
+    }
+
+    // 單筆安全刪除輔助（將「找不到指定的紀錄」視為雲端已清除）
+    async function safeDeleteOneOnCloud(id) {
+      try {
+        await window.ScaleApi.postAction('deleteDispatch', { id: id });
+        return true;
+      } catch (err) {
+        const msg = err && err.message ? String(err.message) : '';
+        if (msg.includes('找不到指定的紀錄')) {
+          return true;
+        }
+        console.warn(`刪除雲端 ID ${id} 發生暫時錯誤，將於核對階段自動補刪:`, err);
+        return false;
+      }
+    }
+
+    // 嚴格串行由大到小刪除（由試算表底部往上刪，徹底杜絕 Google Sheets 併發列號錯位與漏刪）
+    async function deleteIdsSequentiallyOnCloud(ids, progressLabelPrefix) {
+      const sorted = Array.from(new Set(ids.map(Number).filter(Boolean))).sort((a, b) => b - a);
+      for (let i = 0; i < sorted.length; i++) {
+        const id = sorted[i];
+        updateDeleteStatusUI(`${progressLabelPrefix} (${i + 1}/${sorted.length}，請勿關閉分頁)...`);
+        await safeDeleteOneOnCloud(id);
+      }
+    }
+
+    async function processCloudDeleteQueue() {
+      if (isDeleteSyncRunning) return;
+      isDeleteSyncRunning = true;
+
+      try {
+        while (true) {
+          while (pendingCloudDeleteQueue.length > 0) {
+            // 若前面有正在執行的 addDispatch，先等它完成並寫入 tempIdToRealId
+            if (window.ScaleApi && typeof window.ScaleApi.waitForIdle === 'function') {
+              await window.ScaleApi.waitForIdle();
+            }
+
+            // 取出目前佇列中的所有待刪 ID（若刪除過程使用者繼續連續點擊刪除，下一輪 while 會自動接續處理）
+            const rawBatch = pendingCloudDeleteQueue.splice(0, pendingCloudDeleteQueue.length);
+            const resolvedIds = [];
+
+            rawBatch.forEach(rawId => {
+              const mapped = tempIdToRealId.get(rawId);
+              if (mapped) {
+                pendingDeleteIds.add(mapped);
+                verifiedDeleteTargetIds.add(mapped);
+                resolvedIds.push(mapped);
+              } else if (knownTempIds.has(rawId)) {
+                // 該筆新增尚未成功寫入雲端，無須發送不存在的 tempId
+                pendingDeleteIds.delete(rawId);
+                verifiedDeleteTargetIds.delete(rawId);
+              } else {
+                resolvedIds.push(rawId);
+              }
+            });
+
+            const uniqueIds = Array.from(new Set(resolvedIds)).sort((a, b) => b - a);
+            if (uniqueIds.length === 0) continue;
+
+            // 若有多筆且尚未判定 GAS 不支援 batchDeleteDispatches，優先嘗試一次批次刪除
+            let batchDone = false;
+            if (uniqueIds.length > 1 && gasSupportsBatchDelete !== false) {
+              updateDeleteStatusUI(`⏳ 正在批次刪除 ${uniqueIds.length} 筆雲端紀錄...`);
+              try {
+                const batchRes = await window.ScaleApi.postAction('batchDeleteDispatches', { ids: uniqueIds }, { retries: 1 });
+                if (batchRes && batchRes.success) {
+                  gasSupportsBatchDelete = true;
+                  batchDone = true;
+                }
+              } catch (e) {
+                const errMsg = e && e.message ? String(e.message) : '';
+                if (errMsg.includes('未知的 POST 操作')) {
+                  gasSupportsBatchDelete = false;
+                }
+              }
+            }
+
+            if (!batchDone) {
+              await deleteIdsSequentiallyOnCloud(uniqueIds, '⏳ 正在逐筆同步刪除雲端紀錄');
+            }
+          }
+
+          // 所有連續刪除佇列皆已送出後，自動執行「雲端核對與殘留自動補刪」（最多 3 輪）
+          let needRestart = false;
+          let residualIds = [];
+          for (let round = 1; round <= 3; round++) {
+            // 若在核對前使用者又按了新刪除，先回到主迴圈把新刪除做完
+            if (pendingCloudDeleteQueue.length > 0) {
+              needRestart = true;
+              break;
+            }
+
+            // 將 verifiedDeleteTargetIds 中的 tempId 全部映射為正式雲端 ID
+            const checkTargets = new Set();
+            verifiedDeleteTargetIds.forEach(id => {
+              const mapped = tempIdToRealId.get(id);
+              if (mapped) checkTargets.add(mapped);
+              else if (!knownTempIds.has(id)) checkTargets.add(id);
+            });
+
+            if (checkTargets.size === 0) {
+              residualIds = [];
+              break;
+            }
+
+            updateDeleteStatusUI('🔍 正在核對雲端試算表確認無殘留...');
+            let cloudList = [];
+            try {
+              cloudList = await window.ScaleApi.fetchDispatches();
+            } catch (fetchErr) {
+              console.warn('刪除後核對雲端失敗:', fetchErr);
+              break;
+            }
+
+            if (pendingCloudDeleteQueue.length > 0) {
+              needRestart = true;
+              break;
+            }
+
+            // 找出雲端仍殘留的目標紀錄（包含可能同 ID 重複列，幾筆殘留就補刪幾次）
+            const remainingHits = [];
+            cloudList.forEach(r => {
+              const cid = Number(r.id);
+              if (checkTargets.has(cid)) {
+                remainingHits.push(cid);
+              }
+            });
+
+            residualIds = remainingHits;
+            if (remainingHits.length === 0) {
+              break;
+            }
+
+            // 發現殘留，由大到小嚴格逐筆補刪！
+            remainingHits.sort((a, b) => b - a);
+            for (let i = 0; i < remainingHits.length; i++) {
+              updateDeleteStatusUI(`🔄 偵測到 ${remainingHits.length} 筆殘留，自動補刪中 (${i + 1}/${remainingHits.length})...`);
+              await safeDeleteOneOnCloud(remainingHits[i]);
+            }
+          }
+
+          if (needRestart || pendingCloudDeleteQueue.length > 0) {
+            continue;
+          }
+
+          if (residualIds.length === 0) {
+            // 100% 確認雲端已清空
+            verifiedDeleteTargetIds.forEach(id => pendingDeleteIds.delete(id));
+            verifiedDeleteTargetIds.clear();
+            const visibleCount = currentRecords.filter(r => r.plate !== '__SET__').length;
+            updateDeleteStatusUI('✅ 雲端已同步清除完成 (共 ' + visibleCount + ' 筆)');
+          } else {
+            // 連續 3 輪補刪仍有殘留（多半是網路斷線），重新載入雲端真實狀態並明確告知使用者
+            verifiedDeleteTargetIds.forEach(id => pendingDeleteIds.delete(id));
+            verifiedDeleteTargetIds.clear();
+            alert(`因網路不穩定，尚有 ${residualIds.length} 筆雲端紀錄未能清除，畫面已重新同步為雲端最新狀態，請再重試一次。`);
+            await loadRecords();
+          }
+          break;
+        }
+      } finally {
+        isDeleteSyncRunning = false;
+        if (pendingCloudDeleteQueue.length > 0) {
+          processCloudDeleteQueue();
+        } else {
+          const resolvers = deleteSyncDoneResolvers.splice(0, deleteSyncDoneResolvers.length);
+          resolvers.forEach(fn => fn());
+        }
+      }
+    }
+
+    // 若使用者正在刪除同步途中嘗試關閉/重新整理頁面，發出防呆提醒避免雲端殘留
+    window.addEventListener('beforeunload', (e) => {
+      const pendingWrites = window.ScaleApi && typeof window.ScaleApi.getPendingWriteCount === 'function'
+        ? window.ScaleApi.getPendingWriteCount()
+        : 0;
+      if (isDeleteSyncRunning || pendingCloudDeleteQueue.length > 0 || pendingWrites > 0) {
+        e.preventDefault();
+        e.returnValue = '尚有車次資料正在同步刪除至雲端，現在離開可能會造成試算表殘留，確定要離開嗎？';
+      }
+    });
+
+    function deleteRecord(id) {
       if (!confirm("確定要刪除此筆出貨紀錄嗎？")) return;
 
       const targetIdNum = Number(id);
       const rec = currentRecords.find(r => Number(r.id) === targetIdNum || (r.tempId && Number(r.tempId) === targetIdNum));
-      const realId = rec ? rec.id : id;
+      const realId = rec ? Number(rec.id) : targetIdNum;
 
-      // 樂觀更新 (Optimistic UI)：畫面 0 秒立即移除與重新計算累計
-      const originalRecords = [...currentRecords];
-      currentRecords = currentRecords.filter(r => !(Number(r.id) === targetIdNum || (r.tempId && Number(r.tempId) === targetIdNum)));
+      // 標記刪除中（涵蓋 realId 與 tempId），防止背景重整或剛新增完成時回彈
+      pendingDeleteIds.add(targetIdNum);
+      pendingDeleteIds.add(realId);
+      if (rec && rec.tempId) pendingDeleteIds.add(Number(rec.tempId));
+
+      // 若剛好正在編輯這筆紀錄，立即關閉編輯狀態
+      if (editingDispatchId && (Number(editingDispatchId) === targetIdNum || Number(editingDispatchId) === realId)) {
+        cancelEditEntry();
+      }
+
+      // 樂觀更新 (Optimistic UI)：畫面 0 秒立即移除與重新計算累計，讓使用者可無延遲連續刪除下一筆！
+      currentRecords = currentRecords.filter(r => !(Number(r.id) === targetIdNum || Number(r.id) === realId || (r.tempId && Number(r.tempId) === targetIdNum)));
       saveCachedRecords(currentRecords);
       updateKnownProjects();
       renderProjectTabs();
       renderTable();
       updateDemandStatus();
-      
-      const statusEl = document.getElementById("apiStatusText");
-      if (statusEl) statusEl.textContent = '正在同步刪除雲端紀錄...';
 
-      try {
-        // 背景同步至 Google Apps Script 試算表
-        await window.ScaleApi.postAction('deleteDispatch', { id: realId });
-        const visibleCount = currentRecords.filter(r => r.plate !== '__SET__').length;
-        if (statusEl) statusEl.textContent = '連線正常 (共 ' + visibleCount + ' 筆)';
-      } catch (err) {
-        // 若雲端回報找不到該 ID，代表雲端原本就沒有該紀錄（已刪除或失步），視為刪除成功，不需回滾
-        if (err && err.message && err.message.includes('找不到指定的紀錄')) {
-          console.warn("雲端原本就無此紀錄 ID，維持本地已刪除狀態:", id);
-          const visibleCount = currentRecords.filter(r => r.plate !== '__SET__').length;
-          if (statusEl) statusEl.textContent = '連線正常 (共 ' + visibleCount + ' 筆)';
-          return;
-        }
-        // 若是其他網路連線失敗則自動回滾復原
-        alert("雲端同步刪除失敗: " + err.message);
-        currentRecords = originalRecords;
-        saveCachedRecords(currentRecords);
-        updateKnownProjects();
-        renderProjectTabs();
-        renderTable();
-        updateDemandStatus();
-      }
+      // 送入全域串行刪除佇列（支援無限連續點擊刪除 + 自動雲端核對無殘留）
+      enqueueCloudDeletes([realId]);
     }
 
-    async function batchDeleteSelected() {
+    function batchDeleteSelected() {
       const selectedBoxes = Array.from(document.querySelectorAll('.row-select:checked'));
       if (selectedBoxes.length === 0) {
         alert("請先勾選欲刪除的車次！");
@@ -2453,15 +2693,7 @@
         return;
       }
 
-      if (!confirm(`確定要一次刪除已勾選的 ${rawTargetIds.length} 筆出貨紀錄嗎？\n(此動作將從 Google 試算表中同步移除)`)) return;
-
-      const deleteBtn = document.querySelector("button[onclick='batchDeleteSelected()']");
-      if (deleteBtn) {
-        deleteBtn.disabled = true;
-        deleteBtn.textContent = '⏳ 刪除中...';
-      }
-
-      const statusEl = document.getElementById("apiStatusText");
+      if (!confirm(`確定要一次刪除已勾選的 ${rawTargetIds.length} 筆出貨紀錄嗎？\n(此動作將從 Google 試算表中同步移除，同步完成前請勿關閉分頁)`)) return;
 
       // 1. 【樂觀更新 (Optimistic UI) 0 秒瞬間生效】：畫面立即移除所選車次、清空全選勾選框、即刻重算總重與累計需求
       const targetIdSet = new Set();
@@ -2469,20 +2701,31 @@
 
       rawTargetIds.forEach(idNum => {
         targetIdSet.add(idNum);
+        pendingDeleteIds.add(idNum);
         const match = currentRecords.find(r => Number(r.id) === idNum || (r.tempId && Number(r.tempId) === idNum));
         if (match) {
-          targetIdSet.add(Number(match.id));
-          if (match.tempId) targetIdSet.add(Number(match.tempId));
-          cloudIds.push(Number(match.id));
+          const mid = Number(match.id);
+          targetIdSet.add(mid);
+          pendingDeleteIds.add(mid);
+          if (match.tempId) {
+            targetIdSet.add(Number(match.tempId));
+            pendingDeleteIds.add(Number(match.tempId));
+          }
+          cloudIds.push(mid);
         } else {
           cloudIds.push(idNum);
         }
       });
 
+      // 若正在編輯的車次也在本次批次刪除中，自動退出編輯模式
+      if (editingDispatchId && targetIdSet.has(Number(editingDispatchId))) {
+        cancelEditEntry();
+      }
+
       // 從本地記憶體中徹底移除所有選定車次（無論是 realId 還是 tempId）
       currentRecords = currentRecords.filter(r => !targetIdSet.has(Number(r.id)) && (!r.tempId || !targetIdSet.has(Number(r.tempId))));
 
-      // 立即寫入本地持久快取，確保重新整理或關閉分頁絕不回彈
+      // 立即寫入本地持久快取，確保不會回彈
       saveCachedRecords(currentRecords);
       updateKnownProjects();
       renderProjectTabs();
@@ -2492,48 +2735,9 @@
       const checkAll = document.getElementById("checkAll");
       if (checkAll) checkAll.checked = false;
 
-      if (statusEl) statusEl.textContent = `已自畫面移除，正在同步刪除 ${rawTargetIds.length} 筆雲端紀錄...`;
-
-      // 2. 【雲端同步刪除】：優先以 batchDeleteDispatches 一次性批次發送；若失敗則平滑並行發送
+      // 2. 送入統一串行刪除佇列（不鎖死按鈕，可繼續連續勾選刪除，最後自動向雲端核對確保 0 殘留）
       const uniqueCloudIds = Array.from(new Set(cloudIds));
-      let batchSuccess = false;
-      try {
-        const batchRes = await window.ScaleApi.postAction('batchDeleteDispatches', { ids: uniqueCloudIds });
-        if (batchRes && batchRes.success) {
-          batchSuccess = true;
-        }
-      } catch (e) {
-        try {
-          const res2 = await window.ScaleApi.postAction('deleteDispatch', { ids: uniqueCloudIds });
-          if (res2 && res2.success) {
-            batchSuccess = true;
-          }
-        } catch (e2) {
-          batchSuccess = false;
-        }
-      }
-
-      if (!batchSuccess) {
-        // 並行分批發送 (每批 4 筆)，大幅縮減耗時並防止單筆超時
-        const chunkSize = 4;
-        for (let i = 0; i < uniqueCloudIds.length; i += chunkSize) {
-          const chunk = uniqueCloudIds.slice(i, i + chunkSize);
-          if (statusEl) statusEl.textContent = `正在同步雲端試算表 (${Math.min(i + chunkSize, uniqueCloudIds.length)}/${uniqueCloudIds.length})...`;
-          await Promise.allSettled(chunk.map(id =>
-            window.ScaleApi.postAction('deleteDispatch', { id: id }).catch(delErr => {
-              console.warn(`刪除雲端紀錄 ID ${id} 略過 (視為已在雲端清除):`, delErr);
-            })
-          ));
-        }
-      }
-
-      if (deleteBtn) {
-        deleteBtn.disabled = false;
-        deleteBtn.textContent = '🗑️ 刪除已勾選車次';
-      }
-
-      const visibleCount = currentRecords.filter(r => r.plate !== '__SET__').length;
-      if (statusEl) statusEl.textContent = '連線正常 (共 ' + visibleCount + ' 筆)';
+      enqueueCloudDeletes(uniqueCloudIds);
     }
 
     initApiConfig();

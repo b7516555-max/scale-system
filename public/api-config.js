@@ -114,19 +114,24 @@
     return str;
   }
 
-  // 發起 POST 請求 (新增或刪除)
-  async function postAction(actionName, payload = {}) {
-    const baseUrl = getApiBaseUrl();
-    if (!baseUrl) {
-      throw new Error('未設定 GAS Web App API 網址，請先至右上角設定！');
-    }
+  // 全域串行寫入佇列 (FIFO)：防止連續刪除/批次刪除與新增編輯同時打到 Google Sheets 發生列號錯位與殘留
+  let writeQueue = Promise.resolve();
+  let pendingWriteCount = 0;
 
-    const bodyData = {
-      action: actionName,
-      adminKey: getAdminKey(),
-      ...payload
-    };
+  function isNonRetryableError(err) {
+    const msg = err && err.message ? String(err.message) : '';
+    return (
+      msg.includes('找不到指定的紀錄') ||
+      msg.includes('未知的 POST 操作') ||
+      msg.includes('未授權') ||
+      msg.includes('請指定要刪除的紀錄') ||
+      msg.includes('請指定要修改的紀錄') ||
+      msg.includes('必填欄位') ||
+      msg.includes('未設定 GAS Web App')
+    );
+  }
 
+  async function executePostOnce(baseUrl, bodyData) {
     // Google Apps Script doPost 使用 text/plain 可避免預檢請求 (CORS preflight) 被擋
     const res = await fetch(baseUrl, {
       method: 'POST',
@@ -143,6 +148,55 @@
       throw new Error(result.error || '操作失敗');
     }
     return result;
+  }
+
+  // 發起 POST 請求 (新增、修改或刪除；嚴格單線程排隊執行 + 暫時性失敗自動重試)
+  function postAction(actionName, payload = {}, options = {}) {
+    const baseUrl = getApiBaseUrl();
+    if (!baseUrl) {
+      return Promise.reject(new Error('未設定 GAS Web App API 網址，請先至右上角設定！'));
+    }
+
+    const bodyData = {
+      action: actionName,
+      adminKey: getAdminKey(),
+      ...payload
+    };
+    const maxRetries = typeof options.retries === 'number' ? options.retries : 2;
+
+    pendingWriteCount++;
+    const task = writeQueue.then(async () => {
+      let lastErr = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          return await executePostOnce(baseUrl, bodyData);
+        } catch (err) {
+          lastErr = err;
+          if (attempt >= maxRetries || isNonRetryableError(err)) {
+            throw err;
+          }
+          const delayMs = 450 * (attempt + 1);
+          await new Promise(resolve => setTimeout(resolve, delayMs));
+        }
+      }
+      throw lastErr;
+    });
+
+    // 確保佇列在單筆失敗時不會卡死，並正確扣減 pendingWriteCount
+    writeQueue = task.then(
+      () => { pendingWriteCount = Math.max(0, pendingWriteCount - 1); },
+      () => { pendingWriteCount = Math.max(0, pendingWriteCount - 1); }
+    );
+
+    return task;
+  }
+
+  function getPendingWriteCount() {
+    return pendingWriteCount;
+  }
+
+  function waitForIdle() {
+    return writeQueue;
   }
 
   // 雲端同步已移除/封存工程管理邏輯
@@ -228,6 +282,8 @@
     setAdminKey: setAdminKey,
     fetchDispatches: fetchDispatches,
     postAction: postAction,
+    getPendingWriteCount: getPendingWriteCount,
+    waitForIdle: waitForIdle,
     fetchProjectSettings: fetchProjectSettings,
     saveProjectSettings: saveProjectSettings,
     getRemovedProjects: getRemovedProjects,
