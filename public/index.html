@@ -256,7 +256,7 @@
       </div>
       <div class="form-col">
         <div class="form-label-row"><label>工程名稱 / 地點</label></div>
-        <input type="text" id="project" value="苓雅區武慶三路" oninput="onProjectFormInput(this.value)">
+        <input type="text" id="project" placeholder="例如：鳳山" oninput="onProjectFormInput(this.value)">
       </div>
       <div class="form-col">
         <div class="form-label-row"><label>品名 / 料別</label></div>
@@ -825,9 +825,135 @@
 
     let presetProjects = loadPresetProjects();
 
+    function syncPresetProjectFields(pName, fields = {}) {
+      if (!pName) return;
+      const clean = pName.trim();
+      if (!clean) return;
+      const item = presetProjects.find(p => p && (p.name || "").trim() === clean);
+      if (!item) return;
+      if ('customer' in fields) item.customer = fields.customer || "";
+      if ('material' in fields) item.material = fields.material || "";
+      if ('target' in fields) item.target = Number(fields.target) || 0;
+      if ('wait' in fields) item.wait = String(fields.wait || "").trim();
+      savePresetProjects();
+    }
+
+    // 單一資料來源同步：確保「管理工地建檔 (presetProjects)」與「頂部顯示工地 (knownProjects)」100% 完全相符
+    function syncProjectsCatalog() {
+      const removedProjects = getRemovedProjects();
+
+      // 1. 統計目前所有實際過磅車次的工地資訊（排除 __SET__ 與已封存工地）
+      const recordMetaMap = new Map();
+      (currentRecords || []).forEach(r => {
+        if (r.plate === '__SET__') return;
+        const pName = (r.project || "").trim();
+        if (!pName || removedProjects.has(pName)) return;
+        if (!recordMetaMap.has(pName)) {
+          recordMetaMap.set(pName, {
+            customer: (r.customer || "").trim(),
+            material: (r.material || "").trim(),
+            count: 0
+          });
+        }
+        const m = recordMetaMap.get(pName);
+        m.count++;
+        if (!m.customer && r.customer) m.customer = String(r.customer).trim();
+        if (!m.material && r.material) m.material = String(r.material).trim();
+      });
+
+      // 2. 蒐集雲端 __SET__ 設定紀錄中的工地資訊
+      const cloudSetMetaMap = new Map();
+      (currentRecords || []).forEach(r => {
+        if (r.plate !== '__SET__' || !r.customer) return;
+        const pName = String(r.customer).trim();
+        if (!pName || pName === '__PROJECT_CONFIG__' || removedProjects.has(pName)) return;
+        try {
+          const cfg = typeof r.material === 'string' ? JSON.parse(r.material || '{}') : (r.material || {});
+          cloudSetMetaMap.set(pName, {
+            customer: (cfg.customer || "").trim(),
+            material: (cfg.material || "").trim(),
+            target: Number(cfg.target) || 0,
+            wait: String(cfg.wait || "").trim()
+          });
+        } catch (e) {
+          cloudSetMetaMap.set(pName, { customer: "", material: "", target: 0, wait: "" });
+        }
+      });
+
+      // 3. 清理並去重 presetProjects（移除已封存工地）
+      const syncedList = [];
+      const seen = new Set();
+
+      (presetProjects || []).forEach(p => {
+        const pName = p && p.name ? String(p.name).trim() : "";
+        if (!pName || removedProjects.has(pName) || seen.has(pName)) return;
+        seen.add(pName);
+        const recMeta = recordMetaMap.get(pName) || {};
+        const setMeta = cloudSetMetaMap.get(pName) || {};
+        const savedC = localStorage.getItem('scale_customer_' + pName);
+        const savedM = localStorage.getItem('scale_material_' + pName);
+        syncedList.push({
+          name: pName,
+          customer: (savedC !== null ? savedC : (p.customer || setMeta.customer || recMeta.customer || "")).trim(),
+          material: (savedM !== null ? savedM : (p.material || setMeta.material || recMeta.material || "")).trim(),
+          target: getProjectTarget(pName),
+          wait: getProjectWaitPhone(pName)
+        });
+      });
+
+      // 4. 將實際有出車紀錄但尚未在 presetProjects 建檔的工地，自動納入管理建檔清單
+      recordMetaMap.forEach((recMeta, pName) => {
+        if (seen.has(pName)) return;
+        seen.add(pName);
+        const setMeta = cloudSetMetaMap.get(pName) || {};
+        const savedC = localStorage.getItem('scale_customer_' + pName);
+        const savedM = localStorage.getItem('scale_material_' + pName);
+        syncedList.push({
+          name: pName,
+          customer: (savedC !== null ? savedC : (recMeta.customer || setMeta.customer || "")).trim(),
+          material: (savedM !== null ? savedM : (recMeta.material || setMeta.material || "")).trim(),
+          target: getProjectTarget(pName),
+          wait: getProjectWaitPhone(pName)
+        });
+      });
+
+      // 5. 將雲端 __SET__ 有設定但尚未在 presetProjects 的工地，自動納入管理建檔清單
+      cloudSetMetaMap.forEach((setMeta, pName) => {
+        if (seen.has(pName)) return;
+        seen.add(pName);
+        const savedC = localStorage.getItem('scale_customer_' + pName);
+        const savedM = localStorage.getItem('scale_material_' + pName);
+        syncedList.push({
+          name: pName,
+          customer: (savedC !== null ? savedC : (setMeta.customer || "")).trim(),
+          material: (savedM !== null ? savedM : (setMeta.material || "")).trim(),
+          target: getProjectTarget(pName),
+          wait: getProjectWaitPhone(pName)
+        });
+      });
+
+      presetProjects = syncedList;
+      savePresetProjects();
+
+      // 6. 直接由同步後的 presetProjects 建立 knownProjects，確保管理名單與頂部分頁 100% 數量、順序、名稱完全一致
+      knownProjects.clear();
+      presetProjects.forEach(item => {
+        const recMeta = recordMetaMap.get(item.name);
+        knownProjects.set(item.name, {
+          customer: item.customer || "",
+          material: item.material || "",
+          count: recMeta ? recMeta.count : 0
+        });
+      });
+
+      return recordMetaMap;
+    }
+
     function openProjectManager(focusInput = false) {
       document.getElementById("projectModalOverlay").style.display = "flex";
       cancelProjectEdit();
+      updateKnownProjects();
+      renderProjectTabs();
       renderProjectManagerTable();
       if (focusInput) {
         setTimeout(() => {
@@ -851,26 +977,16 @@
       tbody.innerHTML = "";
 
       const removedProjects = getRemovedProjects();
-
-      // 確保排除已封存/移除工程，保持管理建檔清單與頂部分頁 100% 同步連動
-      presetProjects = presetProjects.filter(p => p && p.name && !removedProjects.has(p.name));
-      savePresetProjects();
-
-      // 匯總已出車數統計
-      const countsMap = new Map();
-      (currentRecords || []).forEach(r => {
-        if (r.plate === '__SET__') return;
-        const p = (r.project || "").trim();
-        if (p) countsMap.set(p, (countsMap.get(p) || 0) + 1);
-      });
+      // 先同步單一來源，保證管理工地名單與頂部顯示頁籤 100% 完全相符
+      const recordMetaMap = syncProjectsCatalog();
 
       document.getElementById("mgrProjectCount").textContent = presetProjects.length;
 
       presetProjects.forEach((item, idx) => {
         const pName = item.name || "";
-        const curCount = countsMap.get(pName) || 0;
-        const target = item.target || getProjectTarget(pName) || 0;
-        const wait = item.wait || getProjectWaitPhone(pName) || "";
+        const curCount = recordMetaMap.has(pName) ? recordMetaMap.get(pName).count : 0;
+        const target = getProjectTarget(pName);
+        const wait = getProjectWaitPhone(pName);
         const isActive = (activeProject === pName);
 
         const tr = document.createElement("tr");
@@ -950,7 +1066,11 @@
 
     async function permanentlyDeleteRemovedProject(pName) {
       if (!pName) return;
-      if (!confirm(`確定要徹底刪除【${pName}】嗎？\n此工程名稱將完全從系統清除，不再出現於已封存名單。`)) return;
+      const relatedDispatches = (currentRecords || []).filter(r => r.plate !== '__SET__' && (r.project || '').trim() === pName);
+      const confirmMsg = relatedDispatches.length > 0
+        ? `確定要徹底刪除【${pName}】嗎？\n⚠️ 此工地尚有 ${relatedDispatches.length} 筆歷史出車紀錄，徹底刪除將一併從雲端試算表移除這些車次，讓該工地完全從系統清除。`
+        : `確定要徹底刪除【${pName}】嗎？\n此工程名稱將完全從系統清除，不再出現於已封存名單。`;
+      if (!confirm(confirmMsg)) return;
 
       const removedProjects = getRemovedProjects();
       removedProjects.delete(pName);
@@ -962,46 +1082,79 @@
       localStorage.removeItem('scale_target_' + pName);
       localStorage.removeItem('scale_wait_phone_' + pName);
 
-      // 同步清理雲端 __SET__ 記錄
-      const setRecords = (currentRecords || []).filter(r => r.plate === '__SET__' && r.customer === pName);
-      setRecords.forEach(r => {
-        if (window.ScaleApi) {
-          window.ScaleApi.postAction('deleteDispatch', { id: r.id }).catch(e => console.warn('刪除雲端設定記錄失敗:', e));
+      // 同步清理雲端 __SET__ 記錄與該工地歷史出車記錄（走統一串行刪除佇列確保 0 殘留）
+      const idsToDelete = [];
+      (currentRecords || []).forEach(r => {
+        const isSetRow = r.plate === '__SET__' && (r.customer || '').trim() === pName;
+        const isDispatchRow = r.plate !== '__SET__' && (r.project || '').trim() === pName;
+        if (isSetRow || isDispatchRow) {
+          if (r.id) idsToDelete.push(Number(r.id));
         }
       });
-      currentRecords = (currentRecords || []).filter(r => !(r.plate === '__SET__' && r.customer === pName));
+
+      currentRecords = (currentRecords || []).filter(r => {
+        const isSetRow = r.plate === '__SET__' && (r.customer || '').trim() === pName;
+        const isDispatchRow = r.plate !== '__SET__' && (r.project || '').trim() === pName;
+        return !(isSetRow || isDispatchRow);
+      });
       saveCachedRecords(currentRecords);
+
+      if (idsToDelete.length > 0) {
+        enqueueCloudDeletes(idsToDelete);
+      }
 
       updateKnownProjects();
       renderProjectTabs();
       renderProjectManagerTable();
+      renderTable();
     }
 
     async function clearAllRemovedProjects() {
       const removedProjects = getRemovedProjects();
       if (removedProjects.size === 0) return;
-      if (!confirm(`確定要清空所有已封存的工程地點嗎？（共 ${removedProjects.size} 個）\n清空後這些舊工程名稱將徹底抹除，畫面不再保留。`)) return;
 
       const toPurge = Array.from(removedProjects);
+      const toPurgeSet = new Set(toPurge);
+      const relatedDispatches = (currentRecords || []).filter(r => r.plate !== '__SET__' && toPurgeSet.has((r.project || '').trim()));
+      const confirmMsg = relatedDispatches.length > 0
+        ? `確定要清空所有已封存的工程地點嗎？（共 ${removedProjects.size} 個）\n⚠️ 這些工地共包含 ${relatedDispatches.length} 筆歷史車次，清空將會一併從雲端試算表移除，徹底抹除不再跑出來。`
+        : `確定要清空所有已封存的工程地點嗎？（共 ${removedProjects.size} 個）\n清空後這些舊工程名稱將徹底抹除，畫面不再保留。`;
+      if (!confirm(confirmMsg)) return;
+
       removedProjects.clear();
       saveRemovedProjects(removedProjects, true);
 
+      const idsToDelete = [];
       toPurge.forEach(pName => {
         localStorage.removeItem('scale_customer_' + pName);
         localStorage.removeItem('scale_material_' + pName);
         localStorage.removeItem('scale_target_' + pName);
         localStorage.removeItem('scale_wait_phone_' + pName);
-        const setRecords = (currentRecords || []).filter(r => r.plate === '__SET__' && r.customer === pName);
-        setRecords.forEach(r => {
-          if (window.ScaleApi) {
-            window.ScaleApi.postAction('deleteDispatch', { id: r.id }).catch(e => console.warn('刪除雲端設定記錄失敗:', e));
-          }
-        });
-        currentRecords = (currentRecords || []).filter(r => !(r.plate === '__SET__' && r.customer === pName));
+      });
+
+      (currentRecords || []).forEach(r => {
+        const isSetRow = r.plate === '__SET__' && toPurgeSet.has((r.customer || '').trim());
+        const isDispatchRow = r.plate !== '__SET__' && toPurgeSet.has((r.project || '').trim());
+        if ((isSetRow || isDispatchRow) && r.id) {
+          idsToDelete.push(Number(r.id));
+        }
+      });
+
+      currentRecords = (currentRecords || []).filter(r => {
+        const isSetRow = r.plate === '__SET__' && toPurgeSet.has((r.customer || '').trim());
+        const isDispatchRow = r.plate !== '__SET__' && toPurgeSet.has((r.project || '').trim());
+        return !(isSetRow || isDispatchRow);
       });
       saveCachedRecords(currentRecords);
 
+      if (idsToDelete.length > 0) {
+        enqueueCloudDeletes(idsToDelete);
+      }
+
+      updateKnownProjects();
+      renderProjectTabs();
       renderProjectManagerTable();
+      renderTable();
     }
 
     function startEditProject(idx) {
@@ -1184,9 +1337,13 @@
     async function deleteProjectItem(idx) {
       const item = presetProjects[idx];
       if (!item) return;
-      if (!confirm(`確定要將工程地點【${item.name}】從名單中移除嗎？\n(注意：已出車之歷史資料仍會保留)`)) return;
-      
       const pName = item.name;
+      const carCount = (currentRecords || []).filter(r => r.plate !== '__SET__' && (r.project || '').trim() === pName).length;
+      const hint = carCount > 0
+        ? `(此工地尚有 ${carCount} 筆歷史車次，將一併自頂部顯示頁籤隱藏並封存於下方名單，日後可恢復或徹底刪除)`
+        : `(將同步從頂部顯示頁籤與管理名單移除)`;
+      if (!confirm(`確定要將工程地點【${pName}】從名單中移除嗎？\n${hint}`)) return;
+      
       presetProjects.splice(idx, 1);
       savePresetProjects();
 
@@ -1201,24 +1358,28 @@
       localStorage.removeItem('scale_target_' + pName);
       localStorage.removeItem('scale_wait_phone_' + pName);
 
-      // 同步清理雲端 __SET__ 記錄 (若存在)
-      const setRecords = (currentRecords || []).filter(r => r.plate === '__SET__' && r.customer === pName);
-      setRecords.forEach(r => {
-        if (window.ScaleApi) {
-          window.ScaleApi.postAction('deleteDispatch', { id: r.id }).catch(e => console.warn('刪除雲端設定記錄失敗:', e));
-        }
-      });
-      currentRecords = (currentRecords || []).filter(r => !(r.plate === '__SET__' && r.customer === pName));
+      // 同步清理雲端 __SET__ 記錄 (走統一串行刪除佇列確保 0 殘留)
+      const setIds = (currentRecords || [])
+        .filter(r => r.plate === '__SET__' && (r.customer || '').trim() === pName && r.id)
+        .map(r => Number(r.id));
+      currentRecords = (currentRecords || []).filter(r => !(r.plate === '__SET__' && (r.customer || '').trim() === pName));
+      saveCachedRecords(currentRecords);
+      if (setIds.length > 0) {
+        enqueueCloudDeletes(setIds);
+      }
 
       if (activeProject === pName) {
         activeProject = "";
         localStorage.removeItem('scale_active_project');
+        const projInput = document.getElementById("project");
+        if (projInput) projInput.value = "";
       }
 
       updateKnownProjects();
       renderProjectTabs();
       renderProjectManagerTable();
       renderTable();
+      updateDemandStatus();
     }
 
     function onPlateInput(val) {
@@ -1385,50 +1546,8 @@
     }
 
     function updateKnownProjects() {
-      knownProjects.clear();
-      const removedProjects = getRemovedProjects();
-
-      // 1. 先將預先建檔名單中的工程納入
-      presetProjects.forEach(item => {
-        const pName = (item.name || "").trim();
-        if (pName && !removedProjects.has(pName) && !knownProjects.has(pName)) {
-          const cust = item.customer || localStorage.getItem('scale_customer_' + pName) || "";
-          const mat = item.material || localStorage.getItem('scale_material_' + pName) || "";
-          knownProjects.set(pName, { customer: cust, material: mat, count: 0 });
-        }
-      });
-
-      // 2. 從已有歷史資料匯整出現過的所有個別工地地點（排除 __SET__ 設定記錄）
-      currentRecords.forEach(r => {
-        if (r.plate === '__SET__') return; // 略過設定記錄
-        const pName = r.project ? r.project.trim() : "";
-        if (pName && !removedProjects.has(pName)) {
-          if (!knownProjects.has(pName)) {
-            knownProjects.set(pName, { customer: r.customer || "", material: r.material || "", count: 0 });
-          }
-          knownProjects.get(pName).count++;
-        }
-      });
-
-      // 3. 也檢查雲端 __SET__ 記錄中是否有設定過的案場
-      currentRecords.forEach(r => {
-        if (r.plate === '__SET__' && r.customer) {
-          const pName = r.customer.trim();
-          if (pName && pName !== '__PROJECT_CONFIG__' && !removedProjects.has(pName) && !knownProjects.has(pName)) {
-            const cust = localStorage.getItem('scale_customer_' + pName) || "";
-            const mat = localStorage.getItem('scale_material_' + pName) || "";
-            knownProjects.set(pName, { customer: cust, material: mat, count: 0 });
-          }
-        }
-      });
-
-      // 4. 如果當前表單有設定工程，且尚未在清單中 (且未被標記移除)
-      const formP = document.getElementById("project").value.trim();
-      const formC = document.getElementById("customer").value.trim();
-      const formM = document.getElementById("material").value.trim();
-      if (formP && !removedProjects.has(formP) && !knownProjects.has(formP)) {
-        knownProjects.set(formP, { customer: formC, material: formM, count: 0 });
-      }
+      // 透過單一來源同步 presetProjects 與 knownProjects，確保管理工地與頂部顯示頁籤 100% 相符
+      syncProjectsCatalog();
 
       // 檢查是否有前次保留的 activeProject
       const savedActive = localStorage.getItem('scale_active_project');
@@ -1439,8 +1558,11 @@
       // 如果尚未選定 activeProject 或當前 activeProject 不存在於個別工地清單中，自動選取第一個個別工地
       if (!activeProject || !knownProjects.has(activeProject)) {
         const firstKey = knownProjects.keys().next().value;
-        if (firstKey) {
-          activeProject = firstKey;
+        activeProject = firstKey || "";
+        if (activeProject) {
+          localStorage.setItem('scale_active_project', activeProject);
+        } else {
+          localStorage.removeItem('scale_active_project');
         }
       }
 
@@ -1449,8 +1571,8 @@
         document.getElementById("project").value = activeProject;
         const savedC = localStorage.getItem('scale_customer_' + activeProject);
         const savedM = localStorage.getItem('scale_material_' + activeProject);
-        const cust = savedC || meta.customer;
-        const mat = savedM || meta.material;
+        const cust = savedC !== null ? savedC : meta.customer;
+        const mat = savedM !== null ? savedM : meta.material;
         if (cust) document.getElementById("customer").value = cust;
         if (mat) document.getElementById("material").value = mat;
       }
@@ -1509,11 +1631,13 @@
     function setProjectTarget(pName, val) {
       if (!pName) return;
       const num = parseFloat(val);
-      if (!isNaN(num) && num > 0) {
-        localStorage.setItem('scale_target_' + pName, num);
+      const validNum = (!isNaN(num) && num > 0) ? num : 0;
+      if (validNum > 0) {
+        localStorage.setItem('scale_target_' + pName, validNum);
       } else {
         localStorage.removeItem('scale_target_' + pName);
       }
+      syncPresetProjectFields(pName, { target: validNum });
       updateDemandStatus();
       debouncedSyncProjectSettings(pName);
     }
@@ -1591,6 +1715,7 @@
       }
       if (activeProject) {
         localStorage.setItem('scale_customer_' + activeProject, clean);
+        syncPresetProjectFields(activeProject, { customer: clean });
       }
     }
 
@@ -1602,32 +1727,31 @@
       }
       if (activeProject) {
         localStorage.setItem('scale_material_' + activeProject, clean);
+        syncPresetProjectFields(activeProject, { material: clean });
       }
     }
 
     function onProjectFormInput(val) {
       const clean = (val || "").trim();
       if (!clean) return;
-      if (!knownProjects.has(clean)) {
-        const cVal = document.getElementById("customer").value.trim();
-        const mVal = document.getElementById("material").value.trim();
-        knownProjects.set(clean, { customer: cVal, material: mVal, count: 0 });
+      // 僅切換已存在之工地，避免打字過程中產生殘缺半成品頁籤與「管理工地建檔」不同步
+      if (knownProjects.has(clean)) {
+        activeProject = clean;
+        localStorage.setItem('scale_active_project', clean);
+        const tVal = getProjectTarget(clean);
+        const targetInput = document.getElementById("projectTarget");
+        if (targetInput && document.activeElement !== targetInput) {
+          targetInput.value = tVal > 0 ? tVal : "";
+        }
+        const wVal = getProjectWaitPhone(clean);
+        const waitPhoneInput = document.getElementById("projectWaitPhoneInput");
+        if (waitPhoneInput && document.activeElement !== waitPhoneInput) {
+          waitPhoneInput.value = wVal;
+        }
+        updateDemandStatus();
+        renderProjectTabs();
+        renderTable();
       }
-      activeProject = clean;
-      localStorage.setItem('scale_active_project', clean);
-      const tVal = getProjectTarget(clean);
-      const targetInput = document.getElementById("projectTarget");
-      if (targetInput && document.activeElement !== targetInput) {
-        targetInput.value = tVal > 0 ? tVal : "";
-      }
-      const wVal = getProjectWaitPhone(clean);
-      const waitPhoneInput = document.getElementById("projectWaitPhoneInput");
-      if (waitPhoneInput && document.activeElement !== waitPhoneInput) {
-        waitPhoneInput.value = wVal;
-      }
-      updateDemandStatus();
-      renderProjectTabs();
-      renderTable();
     }
 
     // 當使用者在「預計總量 (噸)」輸入時：即時聯動推算「還要出 (噸)」與下方狀態列
@@ -1642,6 +1766,7 @@
 
       if (!isNaN(num) && num > 0) {
         localStorage.setItem('scale_target_' + activeProject, num);
+        syncPresetProjectFields(activeProject, { target: num });
         // 同步更新「還要出」欄位（若使用者當前未在還要出欄位打字）
         if (remainingInput && document.activeElement !== remainingInput) {
           const rem = Math.max(0, Math.round((num - currentTon) * 100) / 100);
@@ -1649,6 +1774,7 @@
         }
       } else {
         localStorage.removeItem('scale_target_' + activeProject);
+        syncPresetProjectFields(activeProject, { target: 0 });
         if (remainingInput && document.activeElement !== remainingInput) {
           remainingInput.value = "";
         }
@@ -1672,11 +1798,13 @@
       if (!isNaN(remNum) && remNum >= 0) {
         const calculatedTarget = Math.round((currentTon + remNum) * 100) / 100;
         localStorage.setItem('scale_target_' + activeProject, calculatedTarget);
+        syncPresetProjectFields(activeProject, { target: calculatedTarget });
         if (targetInput && document.activeElement !== targetInput) {
           targetInput.value = calculatedTarget;
         }
       } else if (!cleanVal) {
         localStorage.removeItem('scale_target_' + activeProject);
+        syncPresetProjectFields(activeProject, { target: 0 });
         if (targetInput && document.activeElement !== targetInput) {
           targetInput.value = "";
         }
@@ -1714,6 +1842,7 @@
       } else {
         localStorage.removeItem('scale_wait_phone_' + pName);
       }
+      syncPresetProjectFields(pName, { wait: clean });
       updateDemandStatus();
       debouncedSyncProjectSettings(pName);
     }
@@ -1843,18 +1972,40 @@
       const newName = prompt("請輸入新的工程名稱 / 地點：", "小港區沿海路");
       if (!newName || !newName.trim()) return;
       const cleanName = newName.trim();
-      const newCustomer = prompt("請輸入該案場的客戶名稱：", document.getElementById("customer").value || "高雄市政府") || "高雄市政府";
-      const newMaterial = prompt("請輸入該案場的料別：", document.getElementById("material").value || "1/2密集配") || "1/2密集配";
+      const newCustomer = (prompt("請輸入該案場的客戶名稱：", document.getElementById("customer").value || "高雄市政府") || "高雄市政府").trim();
+      const newMaterial = (prompt("請輸入該案場的料別：", document.getElementById("material").value || "1/2密集配") || "1/2密集配").trim();
       const newTarget = prompt("請輸入該工程預計需求量 (噸，可留空稍後設定)：", "");
-      const newWait = prompt("是否有等電話車數？(如: 2台等電話，可留空)：", "");
-      
-      knownProjects.set(cleanName, { customer: newCustomer.trim(), material: newMaterial.trim(), count: 0 });
-      if (newTarget && parseFloat(newTarget) > 0) {
-        setProjectTarget(cleanName, parseFloat(newTarget));
+      const newWait = (prompt("是否有等電話車數？(如: 2台等電話，可留空)：", "") || "").trim();
+      const parsedTarget = (newTarget && parseFloat(newTarget) > 0) ? parseFloat(newTarget) : 0;
+
+      const removedProjects = getRemovedProjects();
+      removedProjects.delete(cleanName);
+      saveRemovedProjects(removedProjects, true);
+
+      if (!presetProjects.some(p => p && p.name === cleanName)) {
+        presetProjects.unshift({
+          name: cleanName,
+          customer: newCustomer,
+          material: newMaterial,
+          target: parsedTarget,
+          wait: newWait
+        });
+        savePresetProjects();
       }
-      if (newWait && newWait.trim()) {
-        setProjectWaitPhone(cleanName, newWait.trim());
+      localStorage.setItem('scale_customer_' + cleanName, newCustomer);
+      localStorage.setItem('scale_material_' + cleanName, newMaterial);
+      if (parsedTarget > 0) {
+        setProjectTarget(cleanName, parsedTarget);
+      } else {
+        localStorage.removeItem('scale_target_' + cleanName);
       }
+      if (newWait) {
+        setProjectWaitPhone(cleanName, newWait);
+      } else {
+        localStorage.removeItem('scale_wait_phone_' + cleanName);
+      }
+      debouncedSyncProjectSettings(cleanName);
+      updateKnownProjects();
       switchProjectTab(cleanName);
     }
 
@@ -2277,6 +2428,12 @@
         exit_time: formattedTime || '-'
       };
 
+      if (!payload.project) {
+        alert("請先填寫或選擇工程名稱 / 地點！");
+        document.getElementById("project").focus();
+        return;
+      }
+
       if (!payload.plate || isNaN(payload.weight) || payload.weight <= 0) {
         alert("請確認車牌與重量填寫正確！");
         return;
@@ -2339,6 +2496,10 @@
       }
 
       // 立即重繪畫面與總重統計 (0 秒無延遲)
+      if (curProject) {
+        activeProject = curProject;
+        localStorage.setItem('scale_active_project', curProject);
+      }
       saveCachedRecords(currentRecords);
       updateKnownProjects();
       renderProjectTabs();

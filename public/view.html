@@ -473,6 +473,8 @@
         if (raw) {
           const list = JSON.parse(raw);
           if (Array.isArray(list) && list.length > 0) {
+            // 先清空舊記憶體設定再重載，避免已刪除工地殘留於頁籤
+            Object.keys(projectSettingsMap).forEach(k => delete projectSettingsMap[k]);
             // 解析出貨車次與工程設定
             list.filter(r => r.plate === '__SET__').forEach(r => {
               try {
@@ -523,7 +525,13 @@
         updateSyncStatus('loading', isManual ? '正在更新...' : '同步最新資料...');
       }
       try {
+        const prevSettingsSig = JSON.stringify(projectSettingsMap);
+        const prevRemovedSig = localStorage.getItem('scale_removed_projects_v1') || '';
+
         const freshData = await window.ScaleApi.fetchDispatches();
+
+        // 先清空舊記憶體設定再從雲端最新 __SET__ 重建，確保已刪除工地同步消失
+        Object.keys(projectSettingsMap).forEach(k => delete projectSettingsMap[k]);
 
         // 從 __SET__ 特殊記錄中讀取工程設定（目標噸數、等電話車數、客戶、料別）
         freshData.filter(r => r.plate === '__SET__').forEach(r => {
@@ -559,10 +567,14 @@
         // 過濾掉 __SET__ 記錄，只保留真正的出貨車次
         const freshDispatches = freshData.filter(r => r.plate !== '__SET__');
 
-        // 比對資料是否有變更
+        // 比對資料、工地設定或封存名單是否有變更
+        const nextSettingsSig = JSON.stringify(projectSettingsMap);
+        const nextRemovedSig = localStorage.getItem('scale_removed_projects_v1') || '';
         const isChanged = dispatches.length !== freshDispatches.length ||
-          JSON.stringify(freshDispatches.map(d => ({ id: d.id, weight: d.weight, plate: d.plate }))) !==
-          JSON.stringify(dispatches.map(d => ({ id: d.id, weight: d.weight, plate: d.plate })));
+          prevSettingsSig !== nextSettingsSig ||
+          prevRemovedSig !== nextRemovedSig ||
+          JSON.stringify(freshDispatches.map(d => ({ id: d.id, weight: d.weight, plate: d.plate, project: d.project, driver: d.driver }))) !==
+          JSON.stringify(dispatches.map(d => ({ id: d.id, weight: d.weight, plate: d.plate, project: d.project, driver: d.driver })));
 
         dispatches = freshDispatches;
 
